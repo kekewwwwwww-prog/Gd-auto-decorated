@@ -90,7 +90,7 @@ jobs:
                   case GameObjectType::WavePortal: case GameObjectType::RobotPortal:
                   case GameObjectType::SpiderPortal: case GameObjectType::SwingPortal:
                   case GameObjectType::InverseMirrorPortal: case GameObjectType::NormalMirrorPortal:
-                  case GameObjectType::SmallSizePortal: case GameObjectType::BigSizePortal:
+                  case GameObjectType::MiniSizePortal:
                   case GameObjectType::TeleportPortal: case GameObjectType::DualPortal:
                   case GameObjectType::SoloPortal:
                       return true;

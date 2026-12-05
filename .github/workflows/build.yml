@@ -11,11 +11,256 @@ jobs:
         config:
           - { name: Android32, os: ubuntu-latest, target: Android32 }
           - { name: Android64, os: ubuntu-latest, target: Android64 }
-          - { name: Windows, os: windows-latest }
     name: ${{ matrix.config.name }}
     runs-on: ${{ matrix.config.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Generate mod files
+        run: |
+          mkdir -p $(dirname mod.json)
+          cat > mod.json <<'GEODE_EOF'
+          {
+            "geode": "v6.1.0",
+            "gd": { "win": "*", "android": "*", "mac": "*", "ios": "*" },
+            "id": "kamu.auto-decorate",
+            "name": "Auto Decorate",
+            "version": "v0.1.0",
+            "developer": "kamu",
+            "description": "Pilih objek di editor, tekan tombol Deco, pilih gaya, lalu Apply untuk dekorasi otomatis.",
+            "tags": ["editor", "utility"]
+          }
+          GEODE_EOF
+          mkdir -p $(dirname CMakeLists.txt)
+          cat > CMakeLists.txt <<'GEODE_EOF'
+          cmake_minimum_required(VERSION 3.21)
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64")
+          set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+
+          project(AutoDecorate VERSION 0.1.0)
+
+          file(GLOB SOURCES src/*.cpp)
+          add_library(${PROJECT_NAME} SHARED ${SOURCES})
+
+          if (NOT DEFINED ENV{GEODE_SDK})
+              message(FATAL_ERROR "Unable to find Geode SDK! Please define GEODE_SDK environment variable.")
+          endif()
+          add_subdirectory($ENV{GEODE_SDK} ${CMAKE_CURRENT_BINARY_DIR}/geode)
+          setup_geode_mod(${PROJECT_NAME})
+          GEODE_EOF
+          mkdir -p $(dirname src/main.cpp)
+          cat > src/main.cpp <<'GEODE_EOF'
+          #include <Geode/Geode.hpp>
+          #include <Geode/modify/EditorUI.hpp>
+          #include <random>
+
+          using namespace geode::prelude;
+
+          // ===== DATA PRESET =====
+          // ids = object ID dekorasi, colors = channel warna. Edit sesukamu.
+          struct Preset {
+              std::string name;
+              std::vector<int> ids;
+              std::vector<int> colors;
+              int perObject; // jumlah deco per objek
+          };
+
+          static std::vector<std::pair<std::string, std::vector<Preset>>> const& catalog() {
+              static std::vector<std::pair<std::string, std::vector<Preset>>> c = {
+                  {"Simple",  {{"Simple",{1,40},{1011},2},{"Light",{1,40},{1011},3},{"Dark",{1,40},{1010},3}}},
+                  {"Modern",  {{"Modern",{1,40,39},{1005,1006},3},{"2.2",{1,40,8},{1005},4},{"2.1",{1,40},{1006},3}}},
+                  {"Culture", {{"Japanese",{1,40,39},{1011,1005},3},{"Chinese",{1,40},{1006,1011},3}}},
+                  {"Neon",    {{"Neon Blue",{1,40,39},{1005},4},{"Neon Pink",{1,40,39},{1006},4},{"Neon White",{1,40},{1011},4}}},
+                  {"Basic",   {{"Cardboard",{1,40},{1011},2},{"Old",{1,40},{1010},3},{"1.9",{1,39},{1011},3}}},
+                  {"Cartoon", {{"Cartoon",{1,40,8},{1005,1006,1011},4},{"Doodle",{39,8},{1011},4}}},
+                  {"Ancient", {{"Prehistoric",{1,40},{1010},3},{"Teater",{1,40,39},{1006},3}}},
+                  {"Nature",  {{"Forest",{1,40,39},{1005},4},{"Ice",{1,39},{1011},4},{"Lava",{1,8,39},{1006},4},{"Sea",{1,40},{1005},3},{"Ocean",{1,40,39},{1005,1011},4}}},
+              };
+              return c;
+          }
+
+          enum Target { Portal, Orb, Block, All3 };
+
+          static bool isPortal(GameObject* o) {
+              switch (o->m_objectType) {
+                  case GameObjectType::InverseGravityPortal: case GameObjectType::NormalGravityPortal:
+                  case GameObjectType::ShipPortal: case GameObjectType::CubePortal:
+                  case GameObjectType::BallPortal: case GameObjectType::UfoPortal:
+                  case GameObjectType::WavePortal: case GameObjectType::RobotPortal:
+                  case GameObjectType::SpiderPortal: case GameObjectType::SwingPortal:
+                  case GameObjectType::InverseMirrorPortal: case GameObjectType::NormalMirrorPortal:
+                  case GameObjectType::SmallSizePortal: case GameObjectType::BigSizePortal:
+                  case GameObjectType::TeleportPortal: case GameObjectType::DualPortal:
+                  case GameObjectType::SoloPortal:
+                      return true;
+                  default: return false;
+              }
+          }
+          static bool isOrb(GameObject* o) {
+              switch (o->m_objectType) {
+                  case GameObjectType::YellowJumpRing: case GameObjectType::PinkJumpRing:
+                  case GameObjectType::GravityRing: case GameObjectType::RedJumpRing:
+                  case GameObjectType::GreenRing: case GameObjectType::DashRing:
+                  case GameObjectType::GravityDashRing: case GameObjectType::CustomRing:
+                  case GameObjectType::SpiderOrb:
+                      return true;
+                  default: return false;
+              }
+          }
+          static bool matches(GameObject* o, Target t) {
+              switch (t) {
+                  case Portal: return isPortal(o);
+                  case Orb: return isOrb(o);
+                  case Block: return o->m_objectType == GameObjectType::Solid;
+                  case All3: return isPortal(o) || isOrb(o) || o->m_objectType == GameObjectType::Solid;
+              }
+              return false;
+          }
+
+          // ===== LOGIKA DEKORASI =====
+          static int applyDeco(LevelEditorLayer* lel, CCArray* sel, Preset const& p, Target t) {
+              static std::mt19937 rng{std::random_device{}()};
+              int made = 0;
+              for (auto* o : CCArrayExt<GameObject*>(sel)) {
+                  if (!matches(o, t)) continue;
+                  auto r = o->getObjectRect();
+                  float cx = r.getMidX(), cy = r.getMidY();
+                  float rx = r.size.width / 2 + 18, ry = r.size.height / 2 + 18;
+                  for (int i = 0; i < p.perObject; i++) {
+                      float a = std::uniform_real_distribution<float>(0.f, 6.2831f)(rng);
+                      CCPoint pos = {cx + std::cos(a) * rx, cy + std::sin(a) * ry};
+                      int id = p.ids[rng() % p.ids.size()];
+                      auto* d = lel->createObject(id, pos, false);
+                      if (!d) continue;
+                      int col = p.colors[rng() % p.colors.size()];
+                      if (d->m_baseColor) d->m_baseColor->m_colorID = col;
+                      d->setRotation((rng() % 4) * 90.f);
+                      made++;
+                  }
+              }
+              return made;
+          }
+
+          // ===== POPUP =====
+          class DecoPopup : public Popup {
+          protected:
+              Ref<CCArray> m_sel;
+              LevelEditorLayer* m_lel = nullptr;
+              size_t m_cat = 0, m_theme = 0;
+              Target m_target = All3;
+              CCMenu* m_themeMenu = nullptr;
+              CCLabelBMFont* m_info = nullptr;
+
+              bool init(CCArray* sel) {
+                  if (!Popup::init(340.f, 230.f)) return false;
+                  m_sel = sel;
+                  m_lel = LevelEditorLayer::get();
+                  this->setTitle("Auto Decorate");
+                  auto sz = m_mainLayer->getContentSize();
+
+                  auto catMenu = CCMenu::create();
+                  catMenu->setPosition({sz.width / 2, sz.height - 55});
+                  catMenu->setContentSize({sz.width - 20, 30});
+                  catMenu->setLayout(RowLayout::create()->setGap(4)->setAutoScale(true));
+                  for (size_t i = 0; i < catalog().size(); i++) {
+                      auto b = CCMenuItemExt::createSpriteExtra(
+                          ButtonSprite::create(catalog()[i].first.c_str(), "bigFont.fnt", "GJ_button_04.png", .5f),
+                          [this, i](auto) { m_cat = i; m_theme = 0; this->rebuildThemes(); });
+                      catMenu->addChild(b);
+                  }
+                  catMenu->updateLayout();
+                  m_mainLayer->addChild(catMenu);
+
+                  m_themeMenu = CCMenu::create();
+                  m_themeMenu->setPosition({sz.width / 2, sz.height / 2 + 5});
+                  m_themeMenu->setContentSize({sz.width - 20, 40});
+                  m_mainLayer->addChild(m_themeMenu);
+
+                  auto tgtMenu = CCMenu::create();
+                  tgtMenu->setPosition({sz.width / 2, 70});
+                  tgtMenu->setContentSize({sz.width - 20, 30});
+                  tgtMenu->setLayout(RowLayout::create()->setGap(6)->setAutoScale(true));
+                  char const* names[] = {"Portal", "Orb", "Block", "Pick all 3"};
+                  for (int i = 0; i < 4; i++) {
+                      auto b = CCMenuItemExt::createSpriteExtra(
+                          ButtonSprite::create(names[i], "bigFont.fnt", "GJ_button_05.png", .5f),
+                          [this, i](auto) { m_target = (Target)i; this->refreshInfo(); });
+                      tgtMenu->addChild(b);
+                  }
+                  tgtMenu->updateLayout();
+                  m_mainLayer->addChild(tgtMenu);
+
+                  m_info = CCLabelBMFont::create("", "chatFont.fnt");
+                  m_info->setPosition({sz.width / 2, 100});
+                  m_mainLayer->addChild(m_info);
+
+                  auto applyMenu = CCMenu::create();
+                  applyMenu->setPosition({sz.width / 2, 30});
+                  applyMenu->addChild(CCMenuItemExt::createSpriteExtra(
+                      ButtonSprite::create("Apply"), [this](auto) { this->onApply(); }));
+                  m_mainLayer->addChild(applyMenu);
+
+                  this->rebuildThemes();
+                  return true;
+              }
+
+              void rebuildThemes() {
+                  m_themeMenu->removeAllChildren();
+                  auto& list = catalog()[m_cat].second;
+                  for (size_t i = 0; i < list.size(); i++) {
+                      auto b = CCMenuItemExt::createSpriteExtra(
+                          ButtonSprite::create(list[i].name.c_str(), "bigFont.fnt", "GJ_button_02.png", .5f),
+                          [this, i](auto) { m_theme = i; this->refreshInfo(); });
+                      m_themeMenu->addChild(b);
+                  }
+                  m_themeMenu->setLayout(RowLayout::create()->setGap(4)->setAutoScale(true));
+                  m_themeMenu->updateLayout();
+                  this->refreshInfo();
+              }
+
+              void refreshInfo() {
+                  char const* tn[] = {"Portal", "Orb", "Block", "Pick all 3"};
+                  m_info->setString(fmt::format("{} > {} | Target: {}",
+                      catalog()[m_cat].first, catalog()[m_cat].second[m_theme].name, tn[m_target]).c_str());
+              }
+
+              void onApply() {
+                  int n = applyDeco(m_lel, m_sel, catalog()[m_cat].second[m_theme], m_target);
+                  Notification::create(fmt::format("{} deco dibuat", n), NotificationIcon::Success)->show();
+                  this->onClose(nullptr);
+              }
+
+          public:
+              static DecoPopup* create(CCArray* sel) {
+                  auto ret = new DecoPopup();
+                  if (ret->init(sel)) { ret->autorelease(); return ret; }
+                  delete ret; return nullptr;
+              }
+          };
+
+          // ===== TOMBOL DI EDITOR =====
+          class $modify(DecoEditorUI, EditorUI) {
+              bool init(LevelEditorLayer* lel) {
+                  if (!EditorUI::init(lel)) return false;
+                  auto menu = this->getChildByID("undo-menu");
+                  if (!menu) return true;
+                  auto spr = ButtonSprite::create("Deco", "bigFont.fnt", "GJ_button_04.png", .6f);
+                  auto btn = CCMenuItemExt::createSpriteExtra(spr, [this](auto) {
+                      auto sel = this->getSelectedObjects();
+                      if (!sel || sel->count() == 0) {
+                          FLAlertLayer::create("Auto Decorate", "Pilih objek dulu di editor.", "OK")->show();
+                          return;
+                      }
+                      DecoPopup::create(sel)->show();
+                  });
+                  btn->setID("deco-button"_spr);
+                  menu->addChild(btn);
+                  menu->updateLayout();
+                  return true;
+              }
+          };
+          GEODE_EOF
       - uses: geode-sdk/build-geode-mod@main
         with:
           combine: true
